@@ -341,6 +341,103 @@ def cmd_flush_dns(args):
     print("DNS cache flushed.")
 
 
+def cmd_health_check(args):
+    """Health check current node and report."""
+    import subprocess
+    PROXY_GROUP = args.group or "♻️自动选择"
+    DELAY_THRESHOLD = args.threshold or 1000
+    PREFERRED = (args.prefer or "🇺🇸").split(",")
+
+    # Get current node from status
+    cfg = api("GET", "/configs")
+    proxies = api("GET", "/proxies")
+    all_proxies = proxies.get("proxies", {})
+    group_data = all_proxies.get(PROXY_GROUP, {})
+    current_node = group_data.get("now", "")
+    node_list = group_data.get("all", [])
+
+    if not current_node:
+        print("❌ 无法获取当前节点", file=sys.stderr)
+        _notify("⚠️ Clash 代理健康检查失败\n无法获取当前节点")
+        sys.exit(1)
+
+    print(f"📍 当前节点: {current_node}")
+
+    # Collect delays from group view (history)
+    nodes = []
+    for name in node_list:
+        nd = all_proxies.get(name, {})
+        hist = nd.get("history", [])
+        delay = hist[-1].get("delay", 0) if hist else 0
+        nodes.append({"name": name, "delay": delay if delay > 0 else None, "is_current": name == current_node})
+
+    current_info = next((n for n in nodes if n["is_current"]), None)
+    current_delay = current_info["delay"] if current_info else None
+
+    if current_delay is None:
+        print(f"⚠️ 当前节点在组视图中无可用延迟")
+        need_switch = True
+    elif current_delay > DELAY_THRESHOLD:
+        print(f"⚠️ 当前节点延迟过高: {current_delay}ms (阈值: {DELAY_THRESHOLD}ms)")
+        need_switch = True
+    else:
+        print(f"✅ 当前节点健康: {current_delay}ms")
+        need_switch = False
+
+    if not need_switch:
+        print("✅ 无需切换节点")
+        return
+
+    # Find best node
+    healthy = [n for n in nodes if n["delay"] is not None and n["delay"] < DELAY_THRESHOLD]
+    if not healthy:
+        msg = f"⚠️ Clash 代理健康检查失败\n当前节点: {current_node}\n状态: 无可用健康节点"
+        _notify(msg)
+        print("❌ 没有找到健康的节点", file=sys.stderr)
+        sys.exit(1)
+
+    def sort_key(n):
+        for i, country in enumerate(PREFERRED):
+            if n["name"].startswith(country):
+                return (i, n["delay"])
+        return (len(PREFERRED), n["delay"])
+
+    healthy.sort(key=sort_key)
+    best = healthy[0]
+
+    if best["name"] == current_node:
+        print("✅ 当前节点已是最优节点")
+        return
+
+    print(f"\n📊 [仅监控模式] 建议切换节点: {current_node} → {best['name']} ({best['delay']}ms)")
+    msg = (f"⚠️ Clash 代理健康告警（未自动切换）\n"
+           f"当前节点: {current_node} (延迟: {current_delay or 'N/A'}ms)\n"
+           f"建议节点: {best['name']} (延迟: {best['delay']}ms)\n\n"
+           f"💡 提示：当前为仅监控模式，不会自动切换")
+    _notify(msg)
+
+
+def _notify(message):
+    """Send notification via openclaw message."""
+    import subprocess
+    try:
+        subprocess.run(
+            ["openclaw", "message", "send",
+             "--channel", "feishu",
+             "--target", "oc_5abfffd1800d92839f3f180d9fb421b3",
+             "--message", message],
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"⚠️ 发送通知失败: {e}", file=sys.stderr)
+
+
+    """Restart mihomo core."""
+    api("PUT", "/restart")
+    print("Core restarting...")
+
+
 def cmd_restart(args):
     """Restart mihomo core."""
     api("PUT", "/restart")
@@ -348,6 +445,7 @@ def cmd_restart(args):
 
 
 def cmd_upgrade_geo(args):
+
     """Update GeoIP/GeoSite databases."""
     api("POST", "/configs/geo")
     print("GeoIP/GeoSite update triggered.")
@@ -398,6 +496,11 @@ def main():
     s.add_argument("--url", help="Test URL")
     s.add_argument("--timeout", type=int, help="Timeout in ms (default: 5000)")
 
+    s = sub.add_parser("health-check", help="Check proxy health and notify if needed")
+    s.add_argument("--group", default="♻️自动选择", help="Proxy group to monitor")
+    s.add_argument("--threshold", type=int, default=1000, help="Delay threshold in ms")
+    s.add_argument("--prefer", default="🇺🇸", help="Preferred country prefixes (comma-separated)")
+
     s = sub.add_parser("delay-group", help="Test all nodes in a group")
     s.add_argument("group", help="Group name")
     s.add_argument("--url", help="Test URL")
@@ -438,6 +541,7 @@ def main():
         "conns-close": cmd_conns_close, "rules": cmd_rules,
         "dns": cmd_dns, "flush-dns": cmd_flush_dns,
         "restart": cmd_restart, "upgrade-geo": cmd_upgrade_geo,
+        "health-check": cmd_health_check,
     }
     if args.cmd in dispatch:
         dispatch[args.cmd](args)

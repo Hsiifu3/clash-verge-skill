@@ -52,7 +52,32 @@ clash-verge.py flush-dns
 # Maintenance
 clash-verge.py restart           # Restart mihomo core
 clash-verge.py upgrade-geo       # Update GeoIP/GeoSite databases
+clash-verge.py health-check      # Check current node health, notify if unhealthy
 ```
+
+## Health Check ( Automated )
+
+The `health-check` command checks the currently selected node in a proxy group and reports if it's unhealthy.
+
+```bash
+# Default check (group=♻️自动选择, threshold=1000ms, prefer=🇺🇸)
+clash-verge.py health-check
+
+# Custom parameters
+clash-verge.py health-check --group "🔥ChatGPT" --threshold 500 --prefer "🇭🇰,🇯🇵"
+```
+
+**What it does:**
+1. Reads current node from the group view
+2. Checks cached delay from mihomo history (no live test, very fast)
+3. If delay > threshold → prints alert and sends Feishu notification
+4. If healthy → prints OK and exits 0
+
+**For cron automation**, use:
+```bash
+python3 ~/.openclaw/workspace/skills/clash-verge/scripts/clash-verge.py health-check
+```
+This is lightweight (<1s) and only hits the local mihomo API — no agent layer involved.
 
 ## Notes
 
