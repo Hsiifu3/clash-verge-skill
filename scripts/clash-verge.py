@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Clash Verge CLI - Control Clash Verge Rev via mihomo external controller API."""
+"""Clash Verge CLI - control Clash Verge Rev / mihomo via external controller API.
+
+Extended locally to support runtime TUN toggling, persistent TUN settings,
+and system proxy inspection/disable flows.
+"""
 
 import argparse
 import json
 import socket
+import subprocess
 import sys
-import urllib.request
+import time
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 DEFAULT_SOCK = "/tmp/verge/verge-mihomo.sock"
 DEFAULT_HTTP = "http://127.0.0.1:9090"
+APP_SUPPORT_DIR = Path("/Users/stan/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
+VERGE_YAML = APP_SUPPORT_DIR / "verge.yaml"
+CONFIG_YAML = APP_SUPPORT_DIR / "config.yaml"
 
 
 def _get_args():
-    """Get connection args from environment or defaults."""
     import os
     sock = os.environ.get("CLASH_SOCK", DEFAULT_SOCK)
     http = os.environ.get("CLASH_API", DEFAULT_HTTP)
@@ -22,46 +30,26 @@ def _get_args():
     return sock, http, secret
 
 
-class UnixHTTPHandler(urllib.request.AbstractHTTPHandler):
-    """HTTP handler for Unix domain sockets."""
-
-    def __init__(self, sock_path):
-        super().__init__()
-        self.sock_path = sock_path
-
-    def http_open(self, req):
-        return self.do_open(self._make_connection, req)
-
-    def _make_connection(self, host, **kwargs):
-        conn = UnixHTTPConnection(self.sock_path)
-        return conn
-
-
 class UnixHTTPConnection:
-    """Minimal HTTP/1.1 over Unix socket."""
-
     def __init__(self, sock_path):
         self.sock_path = sock_path
-        self._sock = None
-        self._response = None
         self.timeout = 10
+        self._sock = None
 
     def request(self, method, url, body=None, headers=None):
         headers = headers or {}
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(self.timeout)
         self._sock.connect(self.sock_path)
-        path = url
-        lines = [f"{method} {path} HTTP/1.1", "Host: localhost", "Connection: close"]
+        lines = [f"{method} {url} HTTP/1.1", "Host: localhost", "Connection: close"]
         if body:
             lines.append(f"Content-Length: {len(body)}")
         for k, v in headers.items():
             lines.append(f"{k}: {v}")
-        lines.append("")
-        lines.append("")
+        lines.extend(["", ""])
         raw = "\r\n".join(lines).encode()
         if body:
-            raw = raw + (body.encode() if isinstance(body, str) else body)
+            raw += body.encode() if isinstance(body, str) else body
         self._sock.sendall(raw)
 
     def getresponse(self):
@@ -76,26 +64,24 @@ class UnixHTTPConnection:
 
 
 class _RawResponse:
-    """Parse raw HTTP response."""
-
     def __init__(self, data):
         parts = data.split(b"\r\n\r\n", 1)
         header_block = parts[0].decode(errors="replace")
         self.body = parts[1] if len(parts) > 1 else b""
-        first_line = header_block.split("\r\n")[0]
-        self.status = int(first_line.split(" ", 2)[1])
-        self.reason = first_line.split(" ", 2)[2] if len(first_line.split(" ", 2)) > 2 else ""
+        first = header_block.split("\r\n")[0]
+        pieces = first.split(" ", 2)
+        self.status = int(pieces[1]) if len(pieces) > 1 else 0
+        self.reason = pieces[2] if len(pieces) > 2 else ""
         self._headers = {}
         for line in header_block.split("\r\n")[1:]:
             if ": " in line:
                 k, v = line.split(": ", 1)
                 self._headers[k.lower()] = v
-        # Handle chunked transfer encoding
         if self._headers.get("transfer-encoding", "").lower() == "chunked":
             self.body = self._decode_chunked(self.body)
 
     def _decode_chunked(self, data):
-        result = b""
+        out = b""
         while data:
             line_end = data.find(b"\r\n")
             if line_end == -1:
@@ -104,256 +90,326 @@ class _RawResponse:
             if not size_str:
                 data = data[line_end + 2:]
                 continue
-            chunk_size = int(size_str, 16)
-            if chunk_size == 0:
+            size = int(size_str, 16)
+            if size == 0:
                 break
-            result += data[line_end + 2:line_end + 2 + chunk_size]
-            data = data[line_end + 2 + chunk_size + 2:]
-        return result
+            out += data[line_end + 2:line_end + 2 + size]
+            data = data[line_end + 2 + size + 2:]
+        return out
 
     def read(self):
         return self.body
 
-    def getheader(self, name, default=None):
-        return self._headers.get(name.lower(), default)
-
-
-# ── API Client ───────────────────────────────────────────────────────
-
 
 def api(method, path, body=None):
-    """Call mihomo API. Prefers Unix socket, falls back to HTTP."""
     sock, http_url, secret = _get_args()
     headers = {"Content-Type": "application/json"}
     if secret:
         headers["Authorization"] = f"Bearer {secret}"
+    payload = json.dumps(body) if body is not None else None
 
     if Path(sock).exists():
         conn = UnixHTTPConnection(sock)
-        conn.request(method, path, body=json.dumps(body) if body else None, headers=headers)
+        conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
         raw = resp.read()
         if resp.status >= 400:
             print(f"API error {resp.status}: {raw.decode(errors='replace')}", file=sys.stderr)
             sys.exit(1)
         return json.loads(raw) if raw.strip() else {}
-    else:
-        url = http_url.rstrip("/") + path
-        data = json.dumps(body).encode() if body else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                raw = resp.read()
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as e:
-            print(f"API error {e.code}: {e.read().decode(errors='replace')}", file=sys.stderr)
-            sys.exit(1)
+
+    url = http_url.rstrip("/") + path
+    req = urllib.request.Request(url, data=payload.encode() if payload else None, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        print(f"API error {e.code}: {e.read().decode(errors='replace')}", file=sys.stderr)
+        sys.exit(1)
 
 
-# ── Commands ─────────────────────────────────────────────────────────
+def _must_exist(path: Path):
+    if not path.exists():
+        print(f"Missing file: {path}", file=sys.stderr)
+        sys.exit(1)
 
 
-def cmd_status(args):
-    """Show overall status."""
+def _read_text(path: Path) -> str:
+    _must_exist(path)
+    return path.read_text()
+
+
+def _write_text(path: Path, text: str):
+    path.write_text(text)
+
+
+def _backup(path: Path) -> Path:
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(path.name + f".bak.{ts}")
+    backup.write_text(path.read_text())
+    return backup
+
+
+def _replace_line(text: str, key: str, value: str) -> str:
+    lines = text.splitlines()
+    replaced = False
+    prefix = f"{key}:"
+    for i, line in enumerate(lines):
+        if line.startswith(prefix):
+            lines[i] = f"{key}: {value}"
+            replaced = True
+            break
+    if not replaced:
+        lines.append(f"{key}: {value}")
+    return "\n".join(lines) + "\n"
+
+
+def _set_config_tun_block(text: str, enable: bool, stack: str, mode: str | None = None) -> str:
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("mode:") and mode is not None:
+            out.append(f"mode: {mode}")
+            i += 1
+            continue
+        if line == "tun:":
+            out.extend([
+                "tun:",
+                f"  enable: {'true' if enable else 'false'}",
+                f"  stack: {stack}",
+                "  auto-route: true",
+                "  strict-route: false",
+                "  auto-detect-interface: true",
+                "  dns-hijack:",
+                "  - any:53",
+            ])
+            i += 1
+            while i < len(lines) and (lines[i].startswith("  ") or lines[i].strip() == ""):
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out) + "\n"
+
+
+def _tun_patch(enable: bool, stack: str):
+    api("PATCH", "/configs", {
+        "tun": {
+            "enable": enable,
+            "stack": stack,
+            "auto-route": True,
+            "auto-detect-interface": True,
+            "dns-hijack": ["any:53"],
+        }
+    })
+
+
+def _network_services():
+    out = subprocess.check_output(["networksetup", "-listallnetworkservices"], text=True)
+    return [line.strip() for line in out.splitlines()[1:] if line.strip() and not line.startswith("*")]
+
+
+def _proxy_state_for(service: str):
+    web = subprocess.check_output(["networksetup", "-getwebproxy", service], text=True)
+    secure = subprocess.check_output(["networksetup", "-getsecurewebproxy", service], text=True)
+    return {"web": web.strip(), "secure": secure.strip()}
+
+
+def _disable_proxy_for(service: str):
+    subprocess.run(["networksetup", "-setwebproxystate", service, "off"], check=True)
+    subprocess.run(["networksetup", "-setsecurewebproxystate", service, "off"], check=True)
+
+
+def cmd_status(_args):
     ver = api("GET", "/version")
     cfg = api("GET", "/configs")
     conns = api("GET", "/connections")
-    proxies_data = api("GET", "/proxies")
 
-    nc = len(conns.get("connections", []))
-    up = conns.get("uploadTotal", 0)
-    down = conns.get("downloadTotal", 0)
-
+    tun = cfg.get("tun", {})
     print(f"Mihomo {ver.get('version', '?')}")
     print(f"Mode: {cfg.get('mode', '?')}")
     print(f"Mixed port: {cfg.get('mixed-port', '?')}")
-    tun = cfg.get("tun", {})
-    print(f"TUN: {'enabled' if tun.get('enable') else 'disabled'} ({tun.get('stack', '?')})")
-    print(f"Log level: {cfg.get('log-level', '?')}")
-    print(f"Connections: {nc} active")
-    print(f"Traffic: ↑ {_fmt_bytes(up)}  ↓ {_fmt_bytes(down)}")
+    print(f"TUN: {'enabled' if tun.get('enable') else 'disabled'}")
+    print(f"TUN stack: {tun.get('stack', '?')}")
+    print(f"TUN device: {tun.get('device', '') or '-'}")
+    print(f"Connections: {len(conns.get('connections', []))} active")
+    print(f"Traffic: ↑ {_fmt_bytes(conns.get('uploadTotal', 0))}  ↓ {_fmt_bytes(conns.get('downloadTotal', 0))}")
 
-    # Show current proxy selections
-    proxies = proxies_data.get("proxies", {})
-    group_types = ("Selector", "URLTest", "Fallback", "LoadBalance")
-    groups = {k: v for k, v in proxies.items() if v.get("type") in group_types}
-    if groups:
-        print(f"\nProxy groups:")
-        for name, g in sorted(groups.items()):
-            now = g.get("now", "-")
-            # Resolve chain: if 'now' is also a group, follow it
-            chain = [now]
-            seen = {name}
-            cur = now
-            while cur in proxies and proxies[cur].get("type") in group_types and cur not in seen:
-                seen.add(cur)
-                cur = proxies[cur].get("now", "")
-                if cur:
-                    chain.append(cur)
-            chain_str = " → ".join(chain)
-            print(f"  {name}: {chain_str}")
+
+def cmd_configs(_args):
+    print(json.dumps(api("GET", "/configs"), ensure_ascii=False, indent=2))
 
 
 def cmd_mode(args):
-    """Get or set proxy mode."""
     if args.value:
         api("PATCH", "/configs", {"mode": args.value})
         print(f"Mode set to: {args.value}")
     else:
-        cfg = api("GET", "/configs")
-        print(f"Mode: {cfg.get('mode', '?')}")
+        print(api("GET", "/configs").get("mode", "?"))
 
 
-def cmd_groups(args):
-    """List proxy groups."""
+def cmd_tun(args):
+    if not args.value:
+        tun = api("GET", "/configs").get("tun", {})
+        print(json.dumps(tun, ensure_ascii=False, indent=2))
+        return
+    stack = "mixed" if args.stack == "mixed" else "gVisor"
+    _tun_patch(args.value == "on", stack)
+    tun = api("GET", "/configs").get("tun", {})
+    state = "enabled" if tun.get("enable") else "disabled"
+    print(f"TUN {state}")
+    print(f"stack: {tun.get('stack', '?')}")
+    print(f"device: {tun.get('device', '') or '-'}")
+
+
+def cmd_persist_tun(args):
+    enable = args.value == "on"
+    stack = "mixed" if args.stack == "mixed" else "gvisor"
+    _backup(VERGE_YAML)
+    _backup(CONFIG_YAML)
+    verge = _read_text(VERGE_YAML)
+    verge = _replace_line(verge, "enable_tun_mode", "true" if enable else "false")
+    _write_text(VERGE_YAML, verge)
+    config = _read_text(CONFIG_YAML)
+    config = _set_config_tun_block(config, enable=enable, stack=stack, mode=None)
+    _write_text(CONFIG_YAML, config)
+    _tun_patch(enable, "mixed" if args.stack == "mixed" else "gVisor")
+    tun = api("GET", "/configs").get("tun", {})
+    print(f"persist_tun: {'on' if enable else 'off'}")
+    print(f"runtime_enable: {tun.get('enable')}")
+    print(f"runtime_device: {tun.get('device', '') or '-'}")
+    print(f"verge_pref: {'true' if 'enable_tun_mode: true' in _read_text(VERGE_YAML) else 'false'}")
+
+
+def _set_system_proxy(enable: bool):
+    _backup(VERGE_YAML)
+    verge = _read_text(VERGE_YAML)
+    verge = _replace_line(verge, "enable_system_proxy", "true" if enable else "false")
+    _write_text(VERGE_YAML, verge)
+    mixed_port = api("GET", "/configs").get("mixed-port", 7897)
+    for svc in _network_services():
+        if enable:
+            subprocess.run(["networksetup", "-setwebproxy", svc, "127.0.0.1", str(mixed_port)], check=True)
+            subprocess.run(["networksetup", "-setsecurewebproxy", svc, "127.0.0.1", str(mixed_port)], check=True)
+            subprocess.run(["networksetup", "-setwebproxystate", svc, "on"], check=True)
+            subprocess.run(["networksetup", "-setsecurewebproxystate", svc, "on"], check=True)
+        else:
+            _disable_proxy_for(svc)
+    time.sleep(2)
+    state = "on" if enable else "off"
+    print(f"set Clash Verge preference: enable_system_proxy={state}")
+    for svc in _network_services():
+        ps = _proxy_state_for(svc)
+        print(f"[{svc}]")
+        print(ps['web'])
+        print("---")
+        print(ps['secure'])
+
+
+def cmd_system_proxy(args):
+    if args.value == "status":
+        verge = _read_text(VERGE_YAML)
+        app_pref = "true" if "enable_system_proxy: true" in verge else "false"
+        print(f"app_pref_enable_system_proxy: {app_pref}")
+        for svc in _network_services():
+            state = _proxy_state_for(svc)
+            print(f"[{svc}]")
+            print(state['web'])
+            print("---")
+            print(state['secure'])
+    elif args.value == "on":
+        _set_system_proxy(True)
+    else:
+        _set_system_proxy(False)
+
+
+def cmd_groups(_args):
     data = api("GET", "/proxies")
     proxies = data.get("proxies", {})
     group_types = ("Selector", "URLTest", "Fallback", "LoadBalance")
-    groups = {k: v for k, v in proxies.items() if v.get("type") in group_types}
-    for name, g in sorted(groups.items()):
-        now = g.get("now", "-")
-        n = len(g.get("all", []))
-        t = g.get("type", "?")
-        print(f"  {name} ({t}): {now}  [{n} nodes]")
+    for name, g in sorted(proxies.items()):
+        if g.get("type") in group_types:
+            print(f"{name} ({g.get('type', '?')}): {g.get('now', '-')} [{len(g.get('all', []))} nodes]")
 
 
 def cmd_nodes(args):
-    """List nodes in a proxy group."""
     data = api("GET", f"/proxies/{_urlencode(args.group)}")
     if "all" not in data:
         print(f"'{args.group}' is not a group or not found.", file=sys.stderr)
         sys.exit(1)
-    now = data.get("now", "")
-    print(f"Group: {args.group} ({data.get('type', '?')})")
-    print(f"Current: {now}\n")
-    for node_name in data.get("all", []):
-        marker = " ★" if node_name == now else ""
-        # Get delay info from history
-        node_data = api("GET", f"/proxies/{_urlencode(node_name)}")
-        history = node_data.get("history", [])
-        delay = history[-1].get("delay", 0) if history else 0
-        delay_str = f"{delay}ms" if delay > 0 else "N/A"
-        print(f"  {node_name}{marker}  ({delay_str})")
+    print(f"Group: {args.group}")
+    print(f"Current: {data.get('now', '-')}")
+    for node in data.get("all", []):
+        marker = " ★" if node == data.get("now") else ""
+        print(f"  {node}{marker}")
 
 
 def cmd_select(args):
-    """Select a node in a proxy group."""
     api("PUT", f"/proxies/{_urlencode(args.group)}", {"name": args.node})
     print(f"Switched '{args.group}' → {args.node}")
 
 
 def cmd_delay(args):
-    """Test delay for a node or group."""
     url = args.url or "http://www.gstatic.com/generate_204"
     timeout = args.timeout or 5000
-    target = args.target
-    result = api("GET", f"/proxies/{_urlencode(target)}/delay?timeout={timeout}&url={_urlencode(url)}")
+    result = api("GET", f"/proxies/{_urlencode(args.target)}/delay?timeout={timeout}&url={_urlencode(url)}")
     d = result.get("delay", 0)
-    if d > 0:
-        print(f"{target}: {d}ms")
-    else:
-        print(f"{target}: timeout / unreachable")
+    print(f"{args.target}: {d}ms" if d > 0 else f"{args.target}: timeout / unreachable")
 
 
 def cmd_delay_group(args):
-    """Test delay for all nodes in a group."""
     url = args.url or "http://www.gstatic.com/generate_204"
     timeout = args.timeout or 5000
     data = api("GET", f"/proxies/{_urlencode(args.group)}")
-    if "all" not in data:
-        print(f"'{args.group}' is not a group.", file=sys.stderr)
-        sys.exit(1)
-    print(f"Testing {len(data['all'])} nodes in '{args.group}'...\n")
-    results = []
-    for node_name in data.get("all", []):
+    for node in data.get("all", []):
         try:
-            r = api("GET", f"/proxies/{_urlencode(node_name)}/delay?timeout={timeout}&url={_urlencode(url)}")
+            r = api("GET", f"/proxies/{_urlencode(node)}/delay?timeout={timeout}&url={_urlencode(url)}")
             d = r.get("delay", 0)
         except SystemExit:
             d = 0
-        results.append((node_name, d))
-    # Sort by delay (0 = timeout, put at end)
-    results.sort(key=lambda x: (x[1] == 0, x[1]))
-    for name, d in results:
-        marker = " ★" if name == data.get("now", "") else ""
-        ds = f"{d}ms" if d > 0 else "timeout"
-        print(f"  {name}{marker}: {ds}")
+        print(f"{node}: {d}ms" if d > 0 else f"{node}: timeout")
 
 
 def cmd_conns(args):
-    """List active connections."""
     data = api("GET", "/connections")
     conns = data.get("connections", [])
-    if not conns:
-        print("No active connections.")
-        return
-    up = data.get("uploadTotal", 0)
-    down = data.get("downloadTotal", 0)
-    print(f"Total: {len(conns)} connections  ↑ {_fmt_bytes(up)}  ↓ {_fmt_bytes(down)}\n")
-    # Sort by download speed desc
-    conns.sort(key=lambda c: c.get("download", 0), reverse=True)
     limit = args.limit or 20
     for c in conns[:limit]:
-        meta = c.get("metadata", {})
-        host = meta.get("host") or meta.get("destinationIP", "?")
-        port = meta.get("destinationPort", "")
-        chain = " → ".join(c.get("chains", []))
-        rule = c.get("rule", "")
-        dl = _fmt_bytes(c.get("download", 0))
-        ul = _fmt_bytes(c.get("upload", 0))
-        print(f"  {host}:{port}  ↑{ul} ↓{dl}  [{chain}]  ({rule})")
-
-
-def cmd_conns_close(args):
-    """Close connections."""
-    if args.id:
-        api("DELETE", f"/connections/{args.id}")
-        print(f"Closed connection {args.id}")
-    else:
-        api("DELETE", "/connections")
-        print("Closed all connections.")
+        md = c.get("metadata", {})
+        print(f"{c.get('id')}  {md.get('type', '?')}  {md.get('host', '') or md.get('destinationIP', '')}  via {' > '.join(c.get('chains', []))}")
+    print(f"showing {min(limit, len(conns))} / {len(conns)} connections")
 
 
 def cmd_rules(args):
-    """List rules."""
     data = api("GET", "/rules")
     rules = data.get("rules", [])
     limit = args.limit or 30
-    print(f"Total: {len(rules)} rules (showing first {limit})\n")
     for r in rules[:limit]:
-        print(f"  {r.get('type','?')}: {r.get('payload','')} → {r.get('proxy','')}")
+        print(f"{r.get('type', '?')}: {r.get('payload', '')} -> {r.get('proxy', '')}")
+    print(f"showing {min(limit, len(rules))} / {len(rules)} rules")
 
 
 def cmd_dns(args):
-    """Query DNS resolution."""
-    result = api("GET", f"/dns/query?name={_urlencode(args.domain)}&type={args.type}")
-    answers = result.get("Answer", [])
-    if not answers:
-        print(f"No DNS records for {args.domain}")
-        return
-    for a in answers:
-        print(f"  {a.get('Name','')}  {a.get('Type','')}  {a.get('data','')}")
+    data = api("GET", f"/dns/query?name={_urlencode(args.domain)}&type={_urlencode(args.type)}")
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def cmd_flush_dns(args):
-    """Flush DNS cache."""
-    api("POST", "/cache/flushdns")
+def cmd_flush_dns(_args):
+    api("POST", "/cache/fakeip/flush")
     print("DNS cache flushed.")
 
 
-def cmd_restart(args):
-    """Restart mihomo core."""
+def cmd_restart(_args):
     api("PUT", "/restart")
     print("Core restarting...")
 
 
-def cmd_upgrade_geo(args):
-    """Update GeoIP/GeoSite databases."""
+def cmd_upgrade_geo(_args):
     api("POST", "/configs/geo")
     print("GeoIP/GeoSite update triggered.")
-
-
-# ── Helpers ──────────────────────────────────────────────────────────
 
 
 def _fmt_bytes(n):
@@ -366,10 +422,7 @@ def _fmt_bytes(n):
 
 def _urlencode(s):
     import urllib.parse
-    return urllib.parse.quote(s, safe="")
-
-
-# ── Main ─────────────────────────────────────────────────────────────
+    return urllib.parse.quote(str(s), safe="")
 
 
 def main():
@@ -380,41 +433,50 @@ def main():
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("status", help="Show overall status")
+    sub.add_parser("configs", help="Show full runtime configs")
 
     s = sub.add_parser("mode", help="Get/set proxy mode")
     s.add_argument("value", nargs="?", choices=["rule", "global", "direct"])
 
+    s = sub.add_parser("tun", help="Get/set runtime TUN state")
+    s.add_argument("value", nargs="?", choices=["on", "off"])
+    s.add_argument("--stack", default="mixed", choices=["mixed", "gvisor"], help="TUN stack when enabling")
+
+    s = sub.add_parser("persist-tun", help="Persist TUN setting to Clash Verge files and runtime")
+    s.add_argument("value", choices=["on", "off"])
+    s.add_argument("--stack", default="mixed", choices=["mixed", "gvisor"], help="TUN stack when enabling")
+
+    s = sub.add_parser("system-proxy", help="Show or set Clash Verge system proxy state")
+    s.add_argument("value", nargs="?", choices=["status", "on", "off"], default="status")
+
     sub.add_parser("groups", help="List proxy groups")
 
     s = sub.add_parser("nodes", help="List nodes in a group")
-    s.add_argument("group", help="Group name")
+    s.add_argument("group")
 
     s = sub.add_parser("select", help="Select node in a group")
-    s.add_argument("group", help="Group name")
-    s.add_argument("node", help="Node name")
+    s.add_argument("group")
+    s.add_argument("node")
 
     s = sub.add_parser("delay", help="Test node delay")
-    s.add_argument("target", help="Node or group name")
-    s.add_argument("--url", help="Test URL")
-    s.add_argument("--timeout", type=int, help="Timeout in ms (default: 5000)")
+    s.add_argument("target")
+    s.add_argument("--url")
+    s.add_argument("--timeout", type=int)
 
     s = sub.add_parser("delay-group", help="Test all nodes in a group")
-    s.add_argument("group", help="Group name")
-    s.add_argument("--url", help="Test URL")
-    s.add_argument("--timeout", type=int, help="Timeout in ms (default: 5000)")
+    s.add_argument("group")
+    s.add_argument("--url")
+    s.add_argument("--timeout", type=int)
 
     s = sub.add_parser("conns", help="List active connections")
-    s.add_argument("--limit", type=int, help="Max connections to show (default: 20)")
-
-    s = sub.add_parser("conns-close", help="Close connections")
-    s.add_argument("--id", help="Connection ID (omit to close all)")
+    s.add_argument("--limit", type=int)
 
     s = sub.add_parser("rules", help="List rules")
-    s.add_argument("--limit", type=int, help="Max rules to show (default: 30)")
+    s.add_argument("--limit", type=int)
 
     s = sub.add_parser("dns", help="Query DNS")
-    s.add_argument("domain", help="Domain to query")
-    s.add_argument("--type", default="A", help="Record type (default: A)")
+    s.add_argument("domain")
+    s.add_argument("--type", default="A")
 
     sub.add_parser("flush-dns", help="Flush DNS cache")
     sub.add_parser("restart", help="Restart mihomo core")
@@ -422,7 +484,6 @@ def main():
 
     args = p.parse_args()
 
-    # Override env from CLI args
     import os
     if args.sock:
         os.environ["CLASH_SOCK"] = args.sock
@@ -432,12 +493,23 @@ def main():
         os.environ["CLASH_SECRET"] = args.secret
 
     dispatch = {
-        "status": cmd_status, "mode": cmd_mode, "groups": cmd_groups,
-        "nodes": cmd_nodes, "select": cmd_select, "delay": cmd_delay,
-        "delay-group": cmd_delay_group, "conns": cmd_conns,
-        "conns-close": cmd_conns_close, "rules": cmd_rules,
-        "dns": cmd_dns, "flush-dns": cmd_flush_dns,
-        "restart": cmd_restart, "upgrade-geo": cmd_upgrade_geo,
+        "status": cmd_status,
+        "configs": cmd_configs,
+        "mode": cmd_mode,
+        "tun": cmd_tun,
+        "persist-tun": cmd_persist_tun,
+        "system-proxy": cmd_system_proxy,
+        "groups": cmd_groups,
+        "nodes": cmd_nodes,
+        "select": cmd_select,
+        "delay": cmd_delay,
+        "delay-group": cmd_delay_group,
+        "conns": cmd_conns,
+        "rules": cmd_rules,
+        "dns": cmd_dns,
+        "flush-dns": cmd_flush_dns,
+        "restart": cmd_restart,
+        "upgrade-geo": cmd_upgrade_geo,
     }
     if args.cmd in dispatch:
         dispatch[args.cmd](args)

@@ -1,69 +1,61 @@
-# Clash Verge CLI Skill
+# Clash Verge Skill
 
-A CLI tool to control [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) via the mihomo external controller API.
+A local skill for controlling **Clash Verge Rev / mihomo** from OpenClaw.
 
-Pure Python, zero dependencies. Supports Unix socket (macOS/Linux) and HTTP API.
+It uses:
+- the mihomo external controller API for runtime changes
+- local Clash Verge config files for persistent changes
+- `networksetup` for macOS system proxy inspection/control
 
-## Features
+## What it can do
 
-- **Status** — View core version, mode, TUN status, traffic stats
-- **Proxy Groups** — List groups, view nodes, switch selections
-- **Delay Testing** — Test individual nodes or entire groups
-- **Connections** — Monitor active connections, close by ID or all
-- **DNS** — Query resolution, flush cache
-- **Rules** — Inspect active routing rules
-- **Maintenance** — Restart core, update GeoIP/GeoSite
+- check runtime status
+- switch proxy mode: `rule` / `global` / `direct`
+- toggle runtime TUN
+- toggle persistent TUN
+- inspect system proxy state
+- enable / disable system proxy
+- inspect groups, nodes, delays, connections, rules, DNS
 
-## Prerequisites
-
-- [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) running
-- Python 3.8+
-- No additional dependencies
-
-## Installation
-
-### As an OpenClaw Skill
+## Main commands
 
 ```bash
-npx clawhub@latest install Hsiifu3/clash-verge-skill
+python3 scripts/clash-verge.py status
+python3 scripts/clash-verge.py configs
+
+python3 scripts/clash-verge.py mode rule
+python3 scripts/clash-verge.py mode global
+python3 scripts/clash-verge.py mode direct
+
+python3 scripts/clash-verge.py tun
+python3 scripts/clash-verge.py tun on
+python3 scripts/clash-verge.py tun off
+python3 scripts/clash-verge.py persist-tun on
+python3 scripts/clash-verge.py persist-tun off
+
+python3 scripts/clash-verge.py system-proxy
+python3 scripts/clash-verge.py system-proxy status
+python3 scripts/clash-verge.py system-proxy on
+python3 scripts/clash-verge.py system-proxy off
 ```
 
-### Manual
+## How it works
 
-```bash
-git clone https://github.com/Hsiifu3/clash-verge-skill.git
-python3 clash-verge-skill/scripts/clash-verge.py status
-```
+### Runtime control
+Runtime changes go to mihomo `/configs`, usually through:
+- `/tmp/verge/verge-mihomo.sock`
+- fallback: `http://127.0.0.1:9090`
 
-## Quick Start
+### Persistent control
+Persistent changes edit these files:
+- `~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml`
+- `~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml`
 
-```bash
-alias cv="python3 /path/to/scripts/clash-verge.py"
+### System proxy control
+System proxy changes use macOS `networksetup` on detected network services.
 
-cv status                    # Overall status
-cv groups                    # List proxy groups
-cv nodes "🔥ChatGPT"         # List nodes in a group
-cv select "🔥ChatGPT" "🇺🇸US Node"  # Switch node
-cv delay "🇺🇸US Node"        # Test delay
-cv conns                     # Active connections
-cv mode rule                 # Set proxy mode
-```
+## Notes
 
-## Connection
-
-The tool auto-detects the connection method:
-
-1. **Unix socket** (preferred): `/tmp/verge/verge-mihomo.sock`
-2. **HTTP API** (fallback): `http://127.0.0.1:9090`
-
-Override via environment variables or CLI flags:
-
-```bash
-export CLASH_SOCK=/tmp/verge/verge-mihomo.sock
-export CLASH_API=http://127.0.0.1:9090
-export CLASH_SECRET=your-secret
-```
-
-## License
-
-MIT
+- This does **not** automate the Clash Verge GUI.
+- It assumes the current Clash Verge file layout is still valid.
+- `system-proxy status` is the safest diagnostic entrypoint because app preference and actual OS state can differ.
